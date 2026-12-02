@@ -1,9 +1,11 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useRef } from 'react'
+import { flushSync } from 'react-dom'
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../contexts/AuthContext'
 import { Printer, ArrowLeft, X } from 'lucide-react'
 import { captureQuotationEmail } from '../lib/quotationEmailPdf'
+import { quotationSignatureRetryUrl, waitForQuotationSignature } from '../lib/quotationPrintSignature'
 
 const FONT = "'Yu Mincho', 'Hiragino Mincho ProN', 'MS Mincho', serif"
 const PROFILE_FIELDS = 'id, name, email, signature_url, avatar_url, office_name, position, phone, role'
@@ -104,6 +106,11 @@ export default function QuotationPrint() {
   const [creatorOptions, setCreatorOptions] = useState([])
   const [creatorOptionsLoaded, setCreatorOptionsLoaded] = useState(false)
   const [approverProfile, setApproverProfile] = useState(null)
+  const [signatureRetry, setSignatureRetry] = useState(null)
+  const [readySignature, setReadySignature] = useState(null)
+  const [printStatus, setPrintStatus] = useState('idle')
+  const printPending = useRef(false)
+  const paperRef = useRef(null)
   const [loading, setLoading] = useState(true)
   const [previewingEmailPdf, setPreviewingEmailPdf] = useState(false)
   const [emailPdfError, setEmailPdfError] = useState('')
@@ -144,9 +151,19 @@ export default function QuotationPrint() {
 
   const isEmailCapture = searchParams.get('email') === '1'
   const previewUnapproved = import.meta.env.DEV && searchParams.get('previewUnapproved') === '1'
+  const requiresSignature = q?.status === 'approved' && !previewUnapproved
+  const signatureSource = approverProfile?.signature_url
+  const signatureSrc = signatureRetry
+    ? quotationSignatureRetryUrl(signatureSource, signatureRetry)
+    : signatureSource
+  const isSignatureReady = Boolean(signatureSrc && readySignature === signatureSrc)
+
   async function buildEmailCapture() {
-    const el = document.getElementById('qprint')
+    const el = paperRef.current
     if (!el) throw new Error('Quotation print content is not available')
+    if (requiresSignature && !await waitForQuotationSignature(el.querySelector('[data-quotation-signature]'))) {
+      throw new Error('Quotation signature is not available')
+    }
     const capture = await captureQuotationEmail(el, `${q.quotation_number || ''} | ${(printTitle || q.title || '').slice(0, 50)}`)
     return { ...capture, pdfFilename: `${buildPdfFilename()}.pdf` }
   }
@@ -187,6 +204,11 @@ export default function QuotationPrint() {
   }, [isEmailCapture, loading, q])
 
   async function load() {
+    setLoading(true)
+    setApproverProfile(null)
+    setSignatureRetry(null)
+    setReadySignature(null)
+    setPrintStatus('idle')
     try {
       // ステップ1: 見積本体・明細・設定を並列取得
       const [quotationRes, itemsRes, settingsRes] = await Promise.all([
@@ -383,9 +405,57 @@ export default function QuotationPrint() {
     window.print()
   }
 
-  function handlePrint() {
-    setShowDialog(false)
-    setTimeout(() => exportPdf(), 150)
+  async function handlePrint(retry = false) {
+    if (printPending.current) return
+    const paper = paperRef.current
+    if (!paper) return
+
+    printPending.current = true
+    setPrintStatus(requiresSignature ? 'checking' : 'idle')
+    try {
+      if (requiresSignature) {
+        if (retry) {
+          const approverId = q.approved_by || q.requested_approver_id
+          const { data } = approverId
+            ? await supabase.from('profiles').select(PROFILE_FIELDS).eq('id', approverId).abortSignal(AbortSignal.timeout(8000)).single()
+            : {}
+          if (paperRef.current !== paper) return
+          flushSync(() => {
+            if (data) setApproverProfile(data)
+            setReadySignature(null)
+            setSignatureRetry(Date.now())
+          })
+        }
+        const image = paper.querySelector('[data-quotation-signature]')
+        const ready = await waitForQuotationSignature(image)
+        if (paperRef.current !== paper) return
+        if (!ready) {
+          setPrintStatus('failed')
+          return
+        }
+      }
+      flushSync(() => {
+        setShowDialog(false)
+        setPrintStatus('idle')
+        if (requiresSignature) setReadySignature(paper.querySelector('[data-quotation-signature]').getAttribute('src'))
+      })
+      exportPdf()
+    } catch {
+      if (paperRef.current === paper) setPrintStatus('failed')
+    } finally {
+      printPending.current = false
+    }
+  }
+
+  function printNotice() {
+    if (printStatus === 'checking') return <p role="status" className="no-print mb-4 text-sm text-blue-700">サイン画像を確認しています…</p>
+    if (printStatus !== 'failed') return null
+    return (
+      <div className="no-print mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+        <p role="alert">サイン画像を読み込めなかったため、PDFを出力していません。再試行しても表示されない場合は、承認者にサインの登録状況を確認してください。</p>
+        <button type="button" onClick={() => handlePrint(true)} className="mt-2 rounded border border-red-300 bg-white px-3 py-1.5 font-medium hover:bg-red-100">再試行</button>
+      </div>
+    )
   }
 
   if (loading) return (
@@ -419,13 +489,15 @@ export default function QuotationPrint() {
             設定変更
           </button>
           <button
-            onClick={() => exportPdf()}
-            className="flex items-center gap-2 bg-blue-600 text-white text-sm px-4 py-2 rounded-lg hover:bg-blue-700"
+            onClick={() => handlePrint(printStatus === 'failed')}
+            disabled={printStatus === 'checking'}
+            className="flex items-center gap-2 bg-blue-600 text-white text-sm px-4 py-2 rounded-lg hover:bg-blue-700 disabled:opacity-50"
           >
             <Printer size={16} /> PDF出力
           </button>
         </div>
       </div>
+      {!showDialog && printNotice()}
       {emailPdfError && <p role="alert" className="no-print mb-4 text-sm text-red-600">{emailPdfError}</p>}
 
       {/* 整合性チェック：保存済み合計と明細からの再計算が一致しない場合に警告（印刷には出ない） */}
@@ -445,7 +517,7 @@ export default function QuotationPrint() {
           <div className="bg-white rounded-2xl shadow-2xl p-8 w-full max-w-md mx-4">
             <div className="flex items-center justify-between mb-6">
               <h2 className="text-xl font-bold text-gray-800">PDF出力設定</h2>
-              <button onClick={() => setShowDialog(false)} className="text-gray-400 hover:text-gray-600">
+              <button onClick={() => setShowDialog(false)} disabled={printStatus === 'checking'} className="text-gray-400 hover:text-gray-600 disabled:opacity-50">
                 <X size={20} />
               </button>
             </div>
@@ -503,18 +575,20 @@ export default function QuotationPrint() {
               </div>
             )}
 
-<div className="flex items-center justify-between">
+            {printNotice()}
+            <div className="flex items-center justify-between">
               <button
-                onClick={handlePrint}
-                className="bg-blue-100 text-blue-700 font-medium px-8 py-2.5 rounded-xl hover:bg-blue-200"
+                onClick={() => handlePrint(printStatus === 'failed')}
+                disabled={printStatus === 'checking'}
+                className="bg-blue-100 text-blue-700 font-medium px-8 py-2.5 rounded-xl hover:bg-blue-200 disabled:opacity-50"
               >
                 プレビュー
               </button>
               <div className="flex gap-5 items-center">
-                <button onClick={() => setShowDialog(false)} className="text-sm text-gray-500 hover:text-gray-700">
+                <button onClick={() => setShowDialog(false)} disabled={printStatus === 'checking'} className="text-sm text-gray-500 hover:text-gray-700 disabled:opacity-50">
                   キャンセル
                 </button>
-                <button onClick={handlePrint} className="text-sm text-blue-600 font-semibold hover:text-blue-800">
+                <button onClick={() => handlePrint(printStatus === 'failed')} disabled={printStatus === 'checking'} className="text-sm text-blue-600 font-semibold hover:text-blue-800 disabled:opacity-50">
                   出力する
                 </button>
               </div>
@@ -524,7 +598,11 @@ export default function QuotationPrint() {
       )}
 
       <div
+        key={q.id}
+        ref={paperRef}
         id="qprint"
+        data-signature-required={requiresSignature || undefined}
+        data-signature-ready={isSignatureReady || undefined}
         className="quotation-paper bg-white mx-auto"
         style={{ width: '210mm', minHeight: '297mm', padding: '12mm 12mm 12mm 10mm', fontFamily: FONT, fontSize: '9pt' }}
       >
@@ -537,6 +615,11 @@ export default function QuotationPrint() {
           printTitle={printTitle}
           creatorProfile={creatorProfile}
           approverProfile={approverProfile}
+          signatureSrc={signatureSrc}
+          onSignatureLoad={async event => {
+            const image = event.currentTarget
+            if (await waitForQuotationSignature(image)) setReadySignature(image.getAttribute('src'))
+          }}
           isCapture={isEmailCapture}
           hasCover={hasCover}
           termsDefault={termsDefault}
@@ -555,6 +638,8 @@ export default function QuotationPrint() {
       <style>{`
         @media print {
           * { -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
+          /* Browser-menu printing cannot be cancelled; do not print unsigned approved content. */
+          #qprint[data-signature-required]:not([data-signature-ready]) { display: none !important; }
           #qprint {
             width: 100% !important;
             padding: 0 !important;
@@ -649,7 +734,7 @@ const catDisplayName = (name, enNames = {}, displayNames = {}) => {
   return defEn ? `${defEn} / ${jp}` : jp
 }
 
-function CoverPage({ q, catGroups, printDate, printTitle, creatorProfile, approverProfile, subtotal, discount, welfareCost, total, taxAmount, isTaxIncl, termsDefault = '', validityDefault = '発行後90日', categoryEnNames = {}, categoryDisplayNames = {}, welfareLabel = '法定福利費', discountLabel = '御値引き' }) {
+function CoverPage({ q, catGroups, printDate, printTitle, creatorProfile, approverProfile, signatureSrc, onSignatureLoad, subtotal, discount, welfareCost, total, taxAmount, isTaxIncl, termsDefault = '', validityDefault = '発行後90日', categoryEnNames = {}, categoryDisplayNames = {}, welfareLabel = '法定福利費', discountLabel = '御値引き' }) {
   const directCustomerName = q.customer_name?.trim()
   const customer = q.customers || (directCustomerName ? { name: directCustomerName } : null)
   const isDirectCustomer = !q.customers && Boolean(directCustomerName)
@@ -900,8 +985,8 @@ function CoverPage({ q, catGroups, printDate, printTitle, creatorProfile, approv
           <div style={s({ fontSize: '7pt', letterSpacing: '0.2em', color: '#888', marginBottom: '3mm' })}>AUTHORIZED SIGNATORY</div>
           {isApproved ? (
             <>
-              {approverProfile?.signature_url && (
-                <img src={approverProfile.signature_url} alt="サイン"
+              {signatureSrc && (
+                <img key={signatureSrc} data-quotation-signature src={signatureSrc} onLoad={onSignatureLoad} alt="サイン"
                   style={{ height: '14mm', maxWidth: '44mm', objectFit: 'contain', objectPosition: 'center bottom', display: 'block', margin: '0 auto 1.5mm' }} />
               )}
               <div style={{ borderTop: '1px solid #888', paddingTop: '1.5mm' }}>
@@ -963,7 +1048,7 @@ function TableHeader({ s }) {
   )
 }
 
-function QuotationBody({ q, items, catGroups, effectivePageBreaks = new Set(), printDate, printTitle, creatorProfile = null, approverProfile = null, isCapture = false, hasCover = false, termsDefault = '', deliveryDefault = '別途御打合せ', paymentDefault = '従来通り', validityDefault = '発行後90日', categoryEnNames = {}, categoryDisplayNames = {}, showSubSubtotals = false, showEnglishLabels = false, welfareLabel = '法定福利費', discountLabel = '御値引き' }) {
+function QuotationBody({ q, items, catGroups, effectivePageBreaks = new Set(), printDate, printTitle, creatorProfile = null, approverProfile = null, signatureSrc, onSignatureLoad, isCapture = false, hasCover = false, termsDefault = '', deliveryDefault = '別途御打合せ', paymentDefault = '従来通り', validityDefault = '発行後90日', categoryEnNames = {}, categoryDisplayNames = {}, showSubSubtotals = false, showEnglishLabels = false, welfareLabel = '法定福利費', discountLabel = '御値引き' }) {
   const [extraAfter, setExtraAfter] = useState({})
 
   const showCtrl = !isCapture
@@ -1271,6 +1356,8 @@ function QuotationBody({ q, items, catGroups, effectivePageBreaks = new Set(), p
           printTitle={printTitle}
           creatorProfile={creatorProfile}
           approverProfile={approverProfile}
+          signatureSrc={signatureSrc}
+          onSignatureLoad={onSignatureLoad}
           subtotal={subtotal}
           discount={discount}
           welfareCost={welfareCost}
