@@ -9,6 +9,7 @@ import { quotationSignatureRetryUrl, waitForQuotationSignature } from '../lib/qu
 
 const FONT = "'Yu Mincho', 'Hiragino Mincho ProN', 'MS Mincho', serif"
 const PROFILE_FIELDS = 'id, name, email, signature_url, avatar_url, office_name, position, phone, role'
+const PRINT_QUOTATION_FIELDS = 'id, quotation_number, title, issue_date, customer_name, created_by, approved_by, requested_approver_id, status, notes, validity_period, discount, welfare_cost, price_display, tax_type, tax_rate, total, categories_json, customers(*), companies(*)'
 
 function titleFontSize(title = '') {
   if (title.length > 50) return '8pt'
@@ -212,7 +213,7 @@ export default function QuotationPrint() {
     try {
       // ステップ1: 見積本体・明細・設定を並列取得
       const [quotationRes, itemsRes, settingsRes] = await Promise.all([
-        supabase.from('quotations').select('*, customers(*), companies(*)').eq('id', id).single(),
+        supabase.from('quotations').select(PRINT_QUOTATION_FIELDS).eq('id', id).single(),
         supabase.from('quotation_items').select('*').eq('quotation_id', id).order('sort_order'),
         supabase.from('settings').select('expense_defaults').single(),
       ])

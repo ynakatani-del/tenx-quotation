@@ -1,6 +1,7 @@
 # In-app guide maintenance
 
-- Update the protected `guide.json` and relevant `handover.json` sections in the same release as affected screens, roles, approvals, exports or external procedures. Use current screen labels. Check the guide and its links on mobile and desktop, including opening it from an unsaved form.
+- For each feature, behavior change, or bug fix, review the user guide, feature list, release history, and administrator handover. Update the affected sections of the protected `guide.json` and `handover.json` in the same release. Include user-visible fixes in the release history; if nothing needs updating, note why in the change review.
+- Verify current screen labels, supported roles, and workflow against the implementation. If intent, scope, or required user action remains unclear after checking the code and existing documents, ask the requester each time before finalizing the guide or release notes. Keep the first view concise and put detailed steps under the relevant topic. Check the guide and its links on mobile and desktop, including opening it from an unsaved form.
 - Record the source revision and actual release evidence in the review. Initial baseline: `9d6743f` (repository and served build checked 2026-11-27); the release entries refer to successful production workflow runs on Nov 25–26 JST. Add a release entry only when production publication is verified, not when committing an unpublished change.
 - Keep app-specific guidance here; record any shared policy change separately in the portal platform guide. Use announcements to direct people to the guide, not as its canonical copy.
 

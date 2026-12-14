@@ -4,6 +4,7 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../contexts/AuthContext'
 import { allocateQuotationNumber, nextRevisionNumber } from '../lib/quotationNumber'
 import DuplicateCreatorSelect from '../components/DuplicateCreatorSelect'
+import QuotationInternalRecords from '../components/QuotationInternalRecords'
 import AmountInput from '../components/AmountInput'
 import SignedAmountInput from '../components/SignedAmountInput'
 import { Plus, Trash2, ChevronUp, ChevronDown, Copy, List, Printer, GripVertical, Pencil, Upload } from 'lucide-react'
@@ -125,6 +126,7 @@ export default function QuotationForm() {
   // 保存処理から常に最新のIDを参照するための ref（state は反映が非同期のため）
   // （新規作成時は doSave 内で作成直後にセットする）
   const idRef = useRef(urlId || null)
+  const newQuotationIdentity = useRef(null)
   useEffect(() => { if (urlId) idRef.current = urlId }, [urlId])
 
   const [customers, setCustomers] = useState([])
@@ -154,6 +156,8 @@ export default function QuotationForm() {
   const [approvers, setApprovers] = useState([])
   const [showApproverModal, setShowApproverModal] = useState(false)
   const [selectedApproverId, setSelectedApproverId] = useState('')
+  const [submissionComment, setSubmissionComment] = useState('')
+  const submissionId = useRef(null)
   const [showDuplicateModal, setShowDuplicateModal] = useState(false)
   const [duplicating, setDuplicating] = useState(false)
   const [duplicateCreatorId, setDuplicateCreatorId] = useState('') // 複製時の作成者（空＝自分。特権管理者のみ変更可）
@@ -357,6 +361,8 @@ export default function QuotationForm() {
       .from('profiles')
       .select('id, name, role, avatar_url')
       .in('role', ['admin', 'super_admin'])
+      .eq('status', 'active')
+      .eq('quotation_suspended', false)
       .order('name')
     setApprovers(approverData || [])
     // 新規作成時: 下書きがあれば復元を提案
@@ -390,19 +396,25 @@ export default function QuotationForm() {
     setApprovalProcessing(true)
     const newStatus = action === 'approve' ? 'approved' : 'rejected'
     // 特権管理者が承認待ちを直接編集していた場合、承認前に修正内容を保存
-    if (action === 'approve' && canEditPending) {
-      try {
-        await handleSave('pending_approval', requestedApproverId, { silent: true })
-      } catch (e) {
-        console.error('承認前の修正保存に失敗:', e)
-      }
+    if (action === 'approve' && canEditPending
+      && !await handleSave('pending_approval', requestedApproverId, { silent: true })) {
+      alert('修正を保存できなかったため、承認していません。')
+      setApprovalProcessing(false)
+      return
     }
-    await supabase.from('quotations').update({
+    const { data: updated, error: updateError } = await supabase.from('quotations').update({
       status: newStatus,
       approved_by: profile.id,
       approved_at: new Date().toISOString(),
-      ...(approvalComment.trim() ? { approval_comment: approvalComment.trim() } : {}),
-    }).eq('id', id)
+      ...(action === 'reject' ? { rejection_reason: approvalComment.trim() || null } : {}),
+      approve_token: null,
+      reject_token: null,
+    }).eq('id', id).eq('status', 'pending_approval').select('id').maybeSingle()
+    if (updateError || !updated) {
+      alert('承認状態を更新できませんでした。見積を再読み込みしてください。')
+      setApprovalProcessing(false)
+      return
+    }
     const { error: notifyError } = await supabase.functions.invoke('notify-requester', {
       body: { quotation_id: id, action, comment: approvalComment.trim(), approver_id: profile.id },
     })
@@ -1201,14 +1213,15 @@ export default function QuotationForm() {
     const run = saveChainRef.current.then(async () => {
       let timer
       try {
-        await Promise.race([
-          doSave(status, approverId, options),
+        const save = doSave(status, approverId, options)
+        const result = options.submission ? await save : await Promise.race([
+          save,
           new Promise((_, reject) => {
             timer = setTimeout(() => reject(new Error('サーバーから応答がありません。通信状況を確認し、ページを再読み込みしてから再度お試しください。')), SAVE_TIMEOUT_MS)
           }),
         ])
         setAutoSaveError('')
-        return true
+        return result !== false
       } catch (err) {
         console.error('保存エラー:', err)
         if (silent) setAutoSaveError(err?.message || String(err))
@@ -1246,7 +1259,7 @@ export default function QuotationForm() {
   }
 
   async function doSave(status = 'draft', approverId = null, options = {}) {
-    const { silent = false, sendApprovalEmail = false } = options
+    const { silent = false, submission } = options
     // 数量が空の明細チェック（silent モードはバックグラウンド保存なのでスキップ）
     if (!silent) {
       const emptyQtyItems = items.filter(i =>
@@ -1256,7 +1269,7 @@ export default function QuotationForm() {
       if (emptyQtyItems.length > 0) {
         const names = emptyQtyItems.map(i => i.name || '（品名未入力）').join('、')
         alert(`数量が入力されていない明細があります:\n${names}\n\n数量を入力してから保存してください。`)
-        return
+        return false
       }
     }
     // 自動保存で作成済みの場合も確実に「更新」として扱う（古い描画時点の id を使わない）
@@ -1286,7 +1299,6 @@ export default function QuotationForm() {
         subtotal,
         tax_amount,
         total,
-        status,
         categories_json: JSON.stringify({
           list: categories,
           meta: categoryMeta,
@@ -1296,41 +1308,16 @@ export default function QuotationForm() {
           show_english_labels: showEnglishLabels,
           item_labels: { welfare: welfareLabel, discount: discountLabel },
         }),
-        ...(status === 'pending_approval' && approverId ? { requested_approver_id: approverId } : {}),
       }
       let quotationId = currentId
 
-      if (currentId) {
-        // 更新時は created_by を変更しない（元の作成者を保持）
-        const { data: updated, error: updateError } = await supabase
-          .from('quotations').update(quotationData).eq('id', currentId).select('id')
-        if (updateError) throw new Error(`見積の更新に失敗しました: ${updateError.message}`)
-        // 権限（RLS）で弾かれた場合はエラーにならず0件更新になるため、ここで検知する
-        if (!updated || updated.length === 0) throw new Error('見積を更新できませんでした（この見積を編集する権限がない可能性があります）')
-        const { error: deleteError } = await supabase.from('quotation_items').delete().eq('quotation_id', currentId)
-        if (deleteError) throw new Error(`明細の更新に失敗しました: ${deleteError.message}`)
-      } else {
-        // 新規作成時のみ created_by を設定
-        quotationData.created_by = profile.id
-        const today = new Date().toISOString().slice(0, 10).replace(/-/g, '')
-        // 採番はDB関数で全件から行う（閲覧範囲が「自分関連のみ」でも他人の番号と重複しないように）
-        const { baseNumber, quotationNumber } = await allocateQuotationNumber(today)
-        const { data, error: insertQError } = await supabase
-          .from('quotations')
-          .insert({
-            ...quotationData,
-            quotation_number: quotationNumber,
-            base_number: baseNumber,
-            revision_number: 1,
-            is_latest_revision: true,
-          })
-          .select('id')
-          .single()
-        if (insertQError || !data) throw new Error(`見積の作成に失敗しました: ${insertQError?.message || '応答が空です'}`)
-        quotationId = data.id
-        // 自動保存で作成された場合、内部IDを保持（URL遷移せずに以降は更新扱い）
-        idRef.current = quotationId
-        setCreatedId(quotationId)
+      if (!currentId) {
+        if (!newQuotationIdentity.current) {
+          const today = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+          const { baseNumber } = await allocateQuotationNumber(today)
+          newQuotationIdentity.current = { id: crypto.randomUUID(), baseNumber }
+        }
+        quotationId = newQuotationIdentity.current.id
       }
 
       const itemsToInsert = items
@@ -1357,28 +1344,39 @@ export default function QuotationForm() {
           unit_price_id: item.unit_price_id || null,
         }))
 
-      if (itemsToInsert.length > 0) {
-        const { error: insertError } = await supabase.from('quotation_items').insert(itemsToInsert)
-        if (insertError) {
-          // unit_price_id カラムが未作成の場合はフォールバック（unit_price_id を除いて再試行）
-          if (insertError.message?.includes('unit_price_id')) {
-            const fallback = itemsToInsert.map(({ unit_price_id, ...rest }) => rest)
-            const { error: fallbackError } = await supabase.from('quotation_items').insert(fallback)
-            if (fallbackError) throw new Error(`明細の保存に失敗しました: ${fallbackError.message}`)
-          } else {
-            throw new Error(`明細の保存に失敗しました: ${insertError.message}`)
-          }
+      const { error: saveError } = await supabase.rpc('save_quotation_snapshot', {
+        p_quotation_id: quotationId,
+        p_expected_status: currentId && status === 'pending_approval' && !submission ? 'pending_approval' : (currentId && quotationStatus) || 'draft',
+        p_data: quotationData,
+        p_items: itemsToInsert,
+        ...(!currentId && { p_new_base: newQuotationIdentity.current.baseNumber }),
+        ...(submission && {
+          p_request_id: submission.id,
+          p_approver_id: approverId,
+          p_comment: submission.comment,
+        }),
+      }).abortSignal(AbortSignal.timeout(20000))
+      if (saveError) {
+        if (!currentId && saveError.code === '23505' && saveError.message?.includes('quotation_number')) {
+          newQuotationIdentity.current = null
         }
+        throw new Error(`見積を保存できませんでした: ${saveError.message}`)
       }
+      if (!currentId) {
+        idRef.current = quotationId
+        setCreatedId(quotationId)
+      }
+      if (quotationStatus === 'rejected' && !submission) setQuotationStatus('draft')
 
-      if (status === 'pending_approval' && sendApprovalEmail) {
-        const capture = await captureScreenshot(quotationId)
+      if (submission) {
         let notifyError = null
         try {
+          const capture = await captureScreenshot(quotationId)
           // invoke は失敗しても例外を投げず { error } を返すため、両方を確認する
           const { error: fnError } = await supabase.functions.invoke('send-approval-email', {
+            signal: AbortSignal.timeout(20000),
             body: {
-              quotation_id: quotationId,
+              submission_id: submission.id,
               screenshot_base64: capture?.screenshotBase64,
               pdf_base64: capture?.pdfBase64,
               pdf_filename: capture?.pdfFilename,
@@ -1485,17 +1483,22 @@ export default function QuotationForm() {
   const canApprove = quotationStatus === 'pending_approval' && canApproveQuotation({ requested_approver_id: requestedApproverId })
   // 申請取消: 承認待ち状態 かつ 自分が作成者
   const canCancelRequest = quotationStatus === 'pending_approval' && quotationCreatedBy && profile?.id === quotationCreatedBy
+  const canWriteInternalMemo = Boolean(id && profile?.id && (
+    quotationCreatedBy === profile.id || createdId === id || isSuperAdmin
+    || (isApprover && (profile.view_scope === 'all' || requestedApproverId === profile.id))
+  ))
 
   async function handleCancelRequest() {
     if (!id) return
     setSaving(true)
     try {
-      const { error } = await supabase
+      const { data: updated, error } = await supabase
         .from('quotations')
-        .update({ status: 'draft', requested_approver_id: null })
+        .update({ status: 'draft', requested_approver_id: null, approve_token: null, reject_token: null })
         .eq('id', id)
         .eq('status', 'pending_approval') // 競合防止
-      if (error) throw error
+        .select('id').maybeSingle()
+      if (error || !updated) throw error || new Error('申請状態が変わりました。再読み込みしてください。')
       setQuotationStatus('draft')
       setRequestedApproverId(null)
       setCancelRequestModal(false)
@@ -2898,11 +2901,12 @@ export default function QuotationForm() {
 
         {/* 備考 */}
         <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">備考</label>
-          <textarea value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3}
+          <label htmlFor="quotation-notes" className="block text-sm font-medium text-gray-700 mb-1">備考</label>
+          <textarea id="quotation-notes" value={form.notes} onChange={e => setForm(f => ({ ...f, notes: e.target.value }))} rows={3}
             readOnly={isReadOnly}
             className={`w-full border border-gray-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 ${isReadOnly ? 'cursor-default resize-none' : ''}`} />
         </div>
+        <QuotationInternalRecords key={id || 'new'} quotationId={id} canWrite={canWriteInternalMemo} />
 
         {/* ボタン */}
         <div className="grid grid-cols-3 items-center">
@@ -2975,7 +2979,12 @@ export default function QuotationForm() {
               <button onClick={() => handleSave('draft')} disabled={saving || !isFormValid}
                 className="px-4 py-2 text-sm text-gray-700 border border-gray-300 rounded-lg hover:bg-gray-50 disabled:opacity-50">下書き保存</button>
               <button
-                onClick={() => { setSelectedApproverId(''); setShowApproverModal(true) }}
+                onClick={() => {
+                  setSelectedApproverId('')
+                  setSubmissionComment('')
+                  submissionId.current = crypto.randomUUID()
+                  setShowApproverModal(true)
+                }}
                 disabled={saving || !isFormValid}
                 className="px-4 py-2 text-sm text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50">
                 {saving ? '保存中...' : '承認申請'}
@@ -3099,7 +3108,7 @@ export default function QuotationForm() {
       {/* 承認申請先選択モーダル */}
       {showApproverModal && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50">
-          <div className="bg-white rounded-xl shadow-lg w-full max-w-sm mx-4 p-6">
+          <div className="bg-white rounded-xl shadow-lg w-full max-w-sm mx-4 p-6 max-h-[90vh] overflow-y-auto">
             <h3 className="font-semibold text-gray-800 mb-1">承認申請先を選択</h3>
             <p className="text-xs text-gray-500 mb-4">承認をお願いする担当者を選んでください</p>
             <div className="space-y-2 mb-5">
@@ -3125,17 +3134,27 @@ export default function QuotationForm() {
                 </label>
               ))}
             </div>
+            <label className="mb-4 block text-sm text-gray-700">
+              承認者へのコメント（任意）
+              <textarea value={submissionComment} onChange={e => setSubmissionComment(e.target.value)}
+                placeholder="再申請では、どこを修正したかを記載できます"
+                maxLength={2000} rows={3} disabled={saving}
+                className="mt-1 block w-full rounded-lg border border-gray-300 p-2" />
+              <span className="mt-1 block text-xs text-gray-500">社内の承認依頼メールと申請履歴に記録されます。見積書PDFには入りません。</span>
+            </label>
             <div className="flex gap-3 justify-end">
-              <button onClick={() => setShowApproverModal(false)}
+              <button onClick={() => setShowApproverModal(false)} disabled={saving}
                 className="px-4 py-2 text-sm text-gray-600 border border-gray-300 rounded-lg">
                 キャンセル
               </button>
               <button
-                onClick={() => {
-                  setShowApproverModal(false)
-                  handleSave('pending_approval', selectedApproverId || null, { sendApprovalEmail: true })
+                onClick={async () => {
+                  const saved = await handleSave('pending_approval', selectedApproverId, {
+                    submission: { id: submissionId.current, comment: submissionComment.trim() },
+                  })
+                  if (saved) setShowApproverModal(false)
                 }}
-                disabled={saving}
+                disabled={saving || !selectedApproverId}
                 className="px-4 py-2 text-sm text-white bg-blue-600 rounded-lg hover:bg-blue-700 disabled:opacity-50">
                 申請する
               </button>
@@ -3247,7 +3266,7 @@ export default function QuotationForm() {
                   <span className="text-xs text-blue-600 font-medium">同一見積の改訂版</span>
                 </div>
                 <div className="text-xs text-blue-700">
-                  見積番号を引き継いだ修正版として作成します。<br />
+                  見積番号を引き継いだ修正版として作成します。社内メモは改版元の記録として残ります。<br />
                   例：{quotationMeta.baseNumber}-{quotationMeta.revisionNumber + 1}
                 </div>
               </button>
@@ -3258,7 +3277,7 @@ export default function QuotationForm() {
                   <span className="text-xs text-purple-600 font-medium">新しい見積番号で作成</span>
                 </div>
                 <div className="text-xs text-purple-700">
-                  新しい見積番号で独立した見積として作成します。<br />明細内容はそのままコピーされます。
+                  新しい見積番号で独立した見積として作成します。<br />明細はコピーしますが、社内メモは引き継ぎません。
                 </div>
               </button>
             </div>

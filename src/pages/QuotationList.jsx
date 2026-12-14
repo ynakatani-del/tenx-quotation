@@ -682,7 +682,7 @@ export default function QuotationList() {
                   <span className="text-xs text-blue-600 font-medium">同一見積の改訂版</span>
                 </div>
                 <div className="text-xs text-blue-700">
-                  見積番号を引き継いだ修正版として作成します。<br />
+                  見積番号を引き継いだ修正版として作成します。社内メモは改版元の記録として残ります。<br />
                   例：{duplicateModal.base_number || duplicateModal.quotation_number}-{(duplicateModal.revision_number || 1) + 1}
                 </div>
               </button>
@@ -693,7 +693,7 @@ export default function QuotationList() {
                   <span className="text-xs text-purple-600 font-medium">新しい見積番号で作成</span>
                 </div>
                 <div className="text-xs text-purple-700">
-                  新しい見積番号で独立した見積として作成します。<br />明細内容はそのままコピーされます。
+                  新しい見積番号で独立した見積として作成します。<br />明細はコピーしますが、社内メモは引き継ぎません。
                 </div>
               </button>
             </div>

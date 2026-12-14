@@ -32,6 +32,7 @@ Deno.serve(async (req: Request) => {
     if (!quotation) return respond({ error: 'not_found' })
     if (quotation.status === 'approved') return respond({ error: 'already_approved' })
     if (quotation.status === 'rejected') return respond({ error: 'already_rejected' })
+    if (quotation.status !== 'pending_approval') return respond({ error: 'not_found' })
 
     const isApproved = action === 'approve'
     const update = {
@@ -45,11 +46,16 @@ Deno.serve(async (req: Request) => {
         rejection_reason: comment || null,
       }),
     }
-    const { error: updateError } = await supabase
+    const { data: updated, error: updateError } = await supabase
       .from('quotations')
       .update(update)
       .eq('id', quotation.id)
+      .eq('status', 'pending_approval')
+      .eq(tokenColumn, token)
+      .select('id')
+      .maybeSingle()
     if (updateError) throw updateError
+    if (!updated) return respond({ error: 'not_found' })
 
     let notificationFailed = false
     try {
