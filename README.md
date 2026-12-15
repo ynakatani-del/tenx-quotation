@@ -5,6 +5,7 @@
 ## Operations
 
 - [Gmail notification relay operations and handover](docs/gmail-notification-relay-operations.md)
+- [Quotation approval mail transition plan (review only)](docs/quotation-approval-mail-transition.md)
 - [Onboarding email notification operations](docs/onboarding-email-notification.md)
 - [In-app guide and protected handover maintenance](docs/quotation-guide-maintenance.md)
 
